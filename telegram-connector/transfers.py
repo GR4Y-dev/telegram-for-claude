@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 import ipaddress
+import logging
 import mimetypes
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import httpx
 
 MB = 1024 * 1024
 CHUNK_SIZE = 256 * 1024
+log = logging.getLogger("telegram-connector.transfers")
 
 
 class TransferError(ValueError):
@@ -136,9 +138,56 @@ def _check_public(host, infos):
             raise TransferError("That hostname is a private or local address. Only public web links work.")
 
 
+def _addresses(infos):
+    """Unique checked IPs, IPv4 first: containers often have no IPv6 route even
+    when DNS returns AAAA records first (Google Cloud Storage, S3)."""
+    seen = []
+    for info in infos:
+        address = info[4][0]
+        if address not in seen:
+            seen.append(address)
+    return sorted(seen, key=lambda a: ipaddress.ip_address(a).version)
+
+
+def _reason(exc):
+    """A short, loggable cause with no link, query string or local path in it.
+    Local OS errors give only their standard errno text (e.g. no space left)."""
+    if isinstance(exc, OSError):
+        return type(exc).__name__ + (f": {os.strerror(exc.errno)}" if exc.errno else "")
+    text = re.sub(r"\S+://\S+", "<link>", str(exc))
+    text = re.sub(r"(/[^\s'\"]*)+", "<path>", text)
+    text = " ".join(text.split())[:160]
+    return type(exc).__name__ + (f": {text}" if text else "")
+
+
+SIGNATURES = (
+    (4, b"ftypqt", "video/quicktime"), (4, b"ftyp", "video/mp4"),
+    (0, b"\x1a\x45\xdf\xa3", "video/webm"), (0, b"GIF8", "image/gif"),
+    (0, b"\x89PNG", "image/png"), (0, b"\xff\xd8\xff", "image/jpeg"),
+    (0, b"%PDF", "application/pdf"), (0, b"PK\x03\x04", "application/zip"),
+    (0, b"OggS", "audio/ogg"), (0, b"ID3", "audio/mpeg"), (0, b"fLaC", "audio/flac"),
+)
+
+
+def sniff(path):
+    """Decide the type from the first bytes, not a server's Content-Type."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(16)
+    except OSError:
+        return ""
+    if head[:4] == b"RIFF":
+        return {b"WAVE": "audio/wav", b"AVI ": "video/x-msvideo", b"WEBP": "image/webp"}.get(head[8:12], "")
+    return next((mime for at, magic, mime in SIGNATURES if head[at:at + len(magic)] == magic), "")
+
+
 async def download_url(url, item):
-    """Pin every connection to a checked IP, retaining Host and the TLS name."""
+    """Pin every connection to a checked IP, retaining Host and the TLS name.
+
+    The URL is used exactly as given (signed links stay byte-for-byte intact);
+    redirects are followed up to 5 times, each hop re-checked."""
     loop = asyncio.get_running_loop()
+    host = ""
     try:
         async with httpx.AsyncClient(timeout=60, follow_redirects=False, trust_env=False,
                                      headers={"User-Agent": "Mozilla/5.0", "Accept-Encoding": "identity"}) as http:
@@ -152,34 +201,51 @@ async def download_url(url, item):
                 host = original.raw_host.decode("ascii")
                 infos = await loop.getaddrinfo(host, original.port or (443 if original.scheme == "https" else 80))
                 _check_public(host, infos)
-                pinned = original.copy_with(host=infos[0][4][0])
-                async with http.stream("GET", pinned, headers={"Host": original.netloc.decode("ascii")},
-                                       extensions={"sni_hostname": host}) as response:
-                    if response.is_redirect:
-                        location = response.headers.get("location")
-                        if not location:
-                            raise TransferError("The link returned a redirect without a destination.")
-                        url = urljoin(url, location)
-                        continue
-                    if response.status_code != 200:
-                        raise TransferError(f"The link answered with error {response.status_code}.")
-                    # Avoid an HTTP decompression bomb before our chunk/size guard.
-                    if response.headers.get("content-encoding", "identity").lower() != "identity":
-                        raise TransferError("The link ignored the uncompressed-download request. Use a direct file link.")
-                    length = response.headers.get("content-length")
-                    if length is not None and not re.fullmatch(r"[0-9]{1,20}", length):
-                        raise TransferError("The link returned an invalid file size.")
-                    item.preflight(int(length) if length is not None else None)
-                    async for chunk in response.aiter_bytes(chunk_size=CHUNK_SIZE):
-                        item.write(chunk)
-                    cd = response.headers.get("content-disposition", "")
-                    found = re.search(r"filename\*?=(?:UTF-8'')?\"?([^\";]+)", cd, re.I)
-                    name = unquote(found[1]) if found else unquote(Path(parsed.path).name)
-                    item.mime = response.headers.get("content-type", "").split(";")[0].strip().lower()
-                    if not Path(name).suffix:
-                        name = (name or "file") + (mimetypes.guess_extension(item.mime) or "")
-                    return item.finish(name)
-    except (httpx.HTTPError, httpx.InvalidURL, OSError):
-        # Exception strings can contain signed URLs, credentials or local paths.
-        raise TransferError("The download failed (network or disk error). Check the link and free space, then try again.") from None
+                addresses = _addresses(infos)
+                for index, address in enumerate(addresses):
+                    pinned = original.copy_with(host=address)
+                    try:
+                        async with http.stream("GET", pinned, headers={"Host": original.netloc.decode("ascii")},
+                                               extensions={"sni_hostname": host}) as response:
+                            if response.is_redirect:
+                                location = response.headers.get("location")
+                                if not location:
+                                    raise TransferError("The link returned a redirect without a destination.")
+                                url = urljoin(url, location)
+                                break
+                            if response.status_code != 200:
+                                raise TransferError(f"{host} answered with HTTP error {response.status_code}. "
+                                                    "A signed link may have expired; get a fresh one.")
+                            # Avoid an HTTP decompression bomb before our chunk/size guard.
+                            if response.headers.get("content-encoding", "identity").lower() != "identity":
+                                raise TransferError("The link ignored the uncompressed-download request. Use a direct file link.")
+                            length = response.headers.get("content-length")
+                            if length is not None and not re.fullmatch(r"[0-9]{1,20}", length):
+                                raise TransferError("The link returned an invalid file size.")
+                            item.preflight(int(length) if length is not None else None)
+                            async for chunk in response.aiter_bytes(chunk_size=CHUNK_SIZE):
+                                item.write(chunk)
+                            cd = response.headers.get("content-disposition", "")
+                            found = re.search(r"filename\*?=(?:UTF-8'')?\"?([^\";]+)", cd, re.I)
+                            name = unquote(found[1]) if found else unquote(Path(parsed.path).name)
+                            header = response.headers.get("content-type", "").split(";")[0].strip().lower()
+                            item.close()
+                            item.mime = sniff(item.path) or header
+                            if not Path(name).suffix:
+                                name = (name or "file") + (mimetypes.guess_extension(item.mime) or "")
+                            return item.finish(name)
+                    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                        # Nothing was received yet: safe to try the next checked address.
+                        log.warning("Download connect to %s (%s) failed: %s", host,
+                                    "IPv6" if ":" in address else "IPv4", _reason(exc))
+                        if index == len(addresses) - 1:
+                            raise
+    except TransferError:
+        raise
+    except (httpx.HTTPError, httpx.InvalidURL, OSError) as exc:
+        # Exception strings can contain signed URLs, credentials or local paths: _reason strips them.
+        reason = _reason(exc)
+        log.warning("Download from %s failed: %s", host or "link", reason)
+        raise TransferError(f"The download from {host or 'the link'} failed ({reason}). "
+                            "Check the link and free space, then try again.") from None
     raise TransferError("That link redirects too many times.")
