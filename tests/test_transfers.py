@@ -347,7 +347,7 @@ class TransfersTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_disk_write_cleans_up(self):
         with self.response(3), patch.object(transfers.Transfer, "write", side_effect=OSError("synthetic-private-detail")):
-            with self.assertRaisesRegex(ValueError, "download failed") as raised:
+            with self.assertRaisesRegex(ValueError, "download from example.test failed") as raised:
                 async with server._fetch_url("https://example.test/file"):
                     self.fail("disk failure ignored")
             self.assertNotIn("synthetic-private-detail", str(raised.exception))
@@ -369,6 +369,99 @@ class TransfersTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("\\", safe)
             self.assertNotIn("\x00", safe)
             self.assertLessEqual(len(safe.encode()), 200)
+
+
+SIGNATURE = ("Expires=1765051200&GoogleAccessId=uploader%40vidiq.iam.gserviceaccount.com&Signature="
+             + "AbC%2Bdef%2Fghi%3D" * 140)  # about 2.5 KB, like GCS/S3 signed links
+SIGNED = "https://storage.googleapis.com/vidiq-uploads/day%2013/day13.mp4?" + SIGNATURE
+V6 = (10, 1, 6, "", ("2a00:1450:4025:402::cf", 443, 0, 0))
+V4 = (2, 1, 6, "", ("142.250.180.27", 443))
+MP4 = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 100
+
+
+class SignedLinkTests(unittest.IsolatedAsyncioTestCase):
+    """Long signed links (vidIQ / Google Cloud Storage / S3) from a container without IPv6."""
+
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.manager = Transfers(2 * MB)
+        self.real_client = httpx.AsyncClient
+        self.seen = []
+        disk = patch.object(transfers.shutil, "disk_usage", lambda _: SimpleNamespace(free=10_000 * MB))
+        disk.start()
+        self.addCleanup(disk.stop)
+
+    @contextmanager
+    def server(self, respond, infos=(V6, V4)):
+        def handler(request):
+            self.seen.append(request)
+            if request.url.host.startswith("2a00"):
+                raise httpx.ConnectError("[Errno 101] Network is unreachable")
+            return respond(request)
+        def client(**kwargs):
+            return self.real_client(transport=httpx.MockTransport(handler), **kwargs)
+        loop = asyncio.get_running_loop()
+        with patch.object(httpx, "AsyncClient", client), \
+                patch.object(loop, "getaddrinfo", AsyncMock(return_value=list(infos))):
+            yield
+
+    async def fetch(self, url):
+        async with self.manager.file(100 * MB, directory=self.tmp.name) as item:
+            await download_url(url, item)
+            return item.path.name, item.mime, item.size
+
+    async def test_ipv4_used_first_and_signed_url_is_byte_exact(self):
+        ok = lambda request: httpx.Response(200, content=MP4, headers={"content-type": "application/octet-stream"})
+        with self.server(ok):
+            name, mime, size = await self.fetch(SIGNED)
+        self.assertEqual((name, mime, size), ("day13.mp4", "video/mp4", len(MP4)))
+        self.assertEqual(self.seen[0].url.host, "142.250.180.27")
+        self.assertEqual(self.seen[0].headers["host"], "storage.googleapis.com")
+        self.assertEqual(self.seen[0].url.raw_path.decode(), SIGNED.split("storage.googleapis.com", 1)[1])
+        self.assertGreater(len(SIGNED), 2048)
+
+    async def test_falls_back_to_ipv6_only_host_family_when_ipv4_unreachable(self):
+        def respond(request):
+            raise httpx.ConnectError("[Errno 101] Network is unreachable")
+        with self.server(respond), self.assertLogs("telegram-connector.transfers", "WARNING") as logs, \
+                self.assertRaises(transfers.TransferError) as caught:
+            await self.fetch(SIGNED)
+        self.assertEqual([r.url.host for r in self.seen], ["142.250.180.27", "2a00:1450:4025:402::cf"])
+        message = str(caught.exception)
+        self.assertIn("storage.googleapis.com", message)
+        self.assertIn("ConnectError: [Errno 101] Network is unreachable", message)
+        for text in (message, *logs.output):
+            self.assertNotIn("Signature", text)
+            self.assertNotIn("vidiq-uploads", text)
+
+    async def test_redirect_to_signed_link_and_type_from_content(self):
+        def respond(request):
+            if request.url.path == "/share":
+                return httpx.Response(302, headers={"location": SIGNED})
+            return httpx.Response(200, content=MP4, headers={
+                "content-type": "binary/octet-stream",
+                "content-disposition": 'attachment; filename="clip"'})
+        with self.server(respond, infos=(V4,)):
+            name, mime, _ = await self.fetch("https://example.com/share")
+        self.assertEqual(mime, "video/mp4")
+        self.assertEqual(name, "clip.mp4")
+        self.assertEqual(self.seen[-1].url.raw_path.decode(), SIGNED.split("storage.googleapis.com", 1)[1])
+
+    async def test_http_error_names_status_and_host_without_query(self):
+        with self.server(lambda r: httpx.Response(403), infos=(V4,)), \
+                self.assertRaises(transfers.TransferError) as caught:
+            await self.fetch(SIGNED)
+        self.assertIn("403", str(caught.exception))
+        self.assertNotIn("Signature", str(caught.exception))
+
+    def test_reason_strips_links_and_paths(self):
+        reason = transfers._reason(httpx.ReadError(f"failed {SIGNED} writing /data/tmp/payload"))
+        self.assertNotIn("Signature", reason)
+        self.assertNotIn("/data", reason)
+        self.assertTrue(reason.startswith("ReadError: failed <link>"))
+        self.assertEqual(transfers._reason(OSError(28, f"disk {SIGNED}")), "OSError: " + os.strerror(28))
+        self.assertEqual(transfers._reason(OSError("synthetic-private-detail")), "OSError")
 
 
 if __name__ == "__main__":
